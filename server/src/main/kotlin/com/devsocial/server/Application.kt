@@ -13,6 +13,10 @@ import io.ktor.serialization.kotlinx.json.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import io.ktor.server.websocket.*
+import io.ktor.websocket.*
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.mindrot.jbcrypt.BCrypt
@@ -39,6 +43,8 @@ fun main() {
 }
 
 fun Application.module() {
+    install(WebSockets)
+
     install(ContentNegotiation) {
         json(Json { ignoreUnknownKeys = true; isLenient = false })
     }
@@ -68,6 +74,50 @@ fun Application.module() {
     routing {
         get("/health") {
             call.respond(ApiMessage("DevSocial API en línea"))
+        }
+
+        authenticate("auth-jwt") {
+            get("/api/v1/users") {
+                val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 50
+                val users = Database.listPublicUsers(limit).map { user ->
+                    PublicUserPresence(
+                        id = user.id,
+                        name = user.name,
+                        online = PresenceRegistry.isOnline(user.id),
+                        lastSeen = PresenceRegistry.lastSeen(user.id)
+                    )
+                }
+                call.respond(users)
+            }
+
+            webSocket("/api/v1/presence") {
+                val principal = call.principal<JWTPrincipal>()
+                val userId = principal?.payload?.subject?.toLongOrNull()
+                if (userId == null) {
+                    close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Autenticación requerida"))
+                    return@webSocket
+                }
+
+                val sessionId = UUID.randomUUID().toString()
+                PresenceRegistry.connect(userId, sessionId)
+                try {
+                    send(Frame.Text("""{"type":"connected","heartbeatIntervalSeconds":25}"""))
+                    for (frame in incoming) {
+                        if (frame is Frame.Text) {
+                            when (frame.readText()) {
+                                "heartbeat" -> {
+                                    PresenceRegistry.heartbeat(userId, sessionId)
+                                    send(Frame.Text("""{"type":"heartbeat_ack"}"""))
+                                }
+                            }
+                        } else if (frame is Frame.Close) {
+                            break
+                        }
+                    }
+                } finally {
+                    PresenceRegistry.disconnect(userId, sessionId)
+                }
+            }
         }
 
         route("/api/v1/auth") {
@@ -150,6 +200,42 @@ private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}
 @Serializable data class UserResponse(val id: Long, val name: String, val email: String)
 @Serializable data class AuthResponse(val token: String, val user: UserResponse)
 @Serializable data class ApiMessage(val message: String)
+@Serializable data class PublicUserPresence(
+    val id: Long,
+    val name: String,
+    val online: Boolean,
+    val lastSeen: Long?
+)
+
+private data class PresenceEntry(val sessionId: String, val lastHeartbeat: Long)
+
+private object PresenceRegistry {
+    private const val ONLINE_TIMEOUT_MS = 75_000L
+    private val entries = ConcurrentHashMap<Long, PresenceEntry>()
+
+    fun connect(userId: Long, sessionId: String) {
+        entries[userId] = PresenceEntry(sessionId, System.currentTimeMillis())
+    }
+
+    fun heartbeat(userId: Long, sessionId: String) {
+        entries.computeIfPresent(userId) { _, current ->
+            if (current.sessionId == sessionId) PresenceEntry(sessionId, System.currentTimeMillis()) else current
+        }
+    }
+
+    fun disconnect(userId: Long, sessionId: String) {
+        entries.computeIfPresent(userId) { _, current ->
+            if (current.sessionId == sessionId) null else current
+        }
+    }
+
+    fun isOnline(userId: Long): Boolean {
+        val entry = entries[userId] ?: return false
+        return System.currentTimeMillis() - entry.lastHeartbeat <= ONLINE_TIMEOUT_MS
+    }
+
+    fun lastSeen(userId: Long): Long? = entries[userId]?.lastHeartbeat
+}
 
 private data class UserRecord(val id: Long, val name: String, val email: String, val passwordHash: String)
 
@@ -193,6 +279,21 @@ private object Database {
                 }
             }
         }
+
+    fun listPublicUsers(limit: Int): List<UserRecord> = connection().use { conn ->
+        conn.prepareStatement(
+            "SELECT id, name, email, password_hash FROM users ORDER BY id DESC LIMIT ?"
+        ).use { statement ->
+            statement.setInt(1, limit)
+            statement.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        add(UserRecord(rs.getLong("id"), rs.getString("name"), rs.getString("email"), rs.getString("password_hash")))
+                    }
+                }
+            }
+        }
+    }
 
     fun findUser(email: String): UserRecord? = connection().use { conn ->
         conn.prepareStatement("SELECT id, name, email, password_hash FROM users WHERE email = ?").use { statement ->
