@@ -30,3 +30,22 @@ Para `/me`, enviar `Authorization: Bearer <token>`.
 - `JWT_ISSUER` y `JWT_AUDIENCE`: opcionales.
 
 No subas credenciales ni secretos al repositorio. En producción usa HTTPS.
+
+
+## Directorio y presencia (v1)
+
+- `GET /api/v1/users?limit=50` — lista perfiles públicos básicos. Requiere JWT Bearer. Devuelve solo ID, nombre, estado online y última señal conocida; nunca expone correo ni contraseña.
+- `WS /api/v1/presence` — conexión WebSocket autenticada con el mismo JWT.
+- El servidor envía `{"type":"connected","heartbeatIntervalSeconds":25}` al conectar.
+- El cliente debe enviar el texto `heartbeat` cada 25 segundos y recibirá `{"type":"heartbeat_ack"}`.
+- Tras 75 segundos sin latidos, el usuario se considera desconectado.
+- Al cerrar el WebSocket, el servidor elimina la sesión correspondiente.
+
+Ejemplo de respuesta del directorio:
+```json
+[
+  { "id": 12, "name": "Sol", "online": true, "lastSeen": 1790000000000 }
+]
+```
+
+La presencia de esta primera versión vive en memoria: si se reinicia el proceso del directorio, todas las sesiones se consideran desconectadas hasta que los teléfonos vuelvan a conectarse. Los perfiles y cuentas sí permanecen en PostgreSQL. El directorio debe estar desplegado en un equipo accesible desde Internet para dar descubrimiento global; los archivos multimedia no se almacenan aquí.
