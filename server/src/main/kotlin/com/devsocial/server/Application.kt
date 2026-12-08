@@ -9,6 +9,7 @@ import io.ktor.server.auth.jwt.*
 import io.ktor.server.engine.*
 import io.ktor.server.netty.*
 import io.ktor.server.plugins.contentnegotiation.*
+import io.ktor.serialization.kotlinx.json.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
@@ -84,7 +85,7 @@ fun Application.module() {
                     call.respond(HttpStatusCode.BadRequest, ApiMessage("Correo electrónico no válido"))
                     return@post
                 }
-                if (password.length !in 8..72) {
+                if (password.length < 8 || password.toByteArray(Charsets.UTF_8).size > 72) {
                     call.respond(HttpStatusCode.BadRequest, ApiMessage("La contraseña debe tener entre 8 y 72 caracteres"))
                     return@post
                 }
